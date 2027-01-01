@@ -1,59 +1,43 @@
 # -*- coding: utf-8 -*-
 """
-Met a jour items.json a partir d'eqlwiki. Concu pour tourner chez GitHub (Actions),
-donc sans aucune dependance et sans toucher au HTML du site.
+Ajoute aux bases du site les objets NOUVEAUX ou CORRIGES sur eqlwiki. Tourne chez GitHub
+(Actions), sans aucune dependance et sans toucher au HTML du site.
 
-Fonctionnement :
-  1. recupere la liste des titres de Category:Items (~22 requetes, titres seuls)
-  2. garde uniquement les noms d'objets reellement cites dans index.html
-  3. telecharge la fiche de ces objets-la (~3 requetes)
-  4. recupere la fiche des EFFETS cites par ces objets (pages Spellpage du wiki)
-  5. ecrit items.json seulement si les garde-fous passent
+eqlwiki n'est PAS la source du site, seulement de quoi reperer les nouveautes :
+  - rien n'est jamais retire ;
+  - une fiche du site n'est reprise que si celle du wiki a change depuis le dernier passage ;
+  - taux de drop, quetes, descriptions d'effets et provenances deja connus restent.
+spells.json (client du jeu) et era.json ne sont jamais modifies.
 
-Les effets : la fiche objet ne donne que le NOM du proc ("Effect: Ykesha"), jamais ce
-qu'il fait. La description vit sur une page a part. On la recupere pour pouvoir afficher
-"Ykesha - DD proc, interrompt les sorts, 475 de haine" au lieu d'un nom seul.
-Cette partie ne doit JAMAIS faire echouer la mise a jour des objets : en cas de pepin
-on garde les effets precedents.
+01/01/2027 : depuis le 31/12/2026 l'API d'eqlwiki refuse les programmes sans cle
+(403 eql-key-required). On lit donc la copie publique du wiki, sans cle, que sa page
+API_Documentation conseille pour les lectures en gros :
+  https://github.com/Maergoth/EQL-EOZ, branche dataset
+Elle ne contient ni taux de drop, ni description des effets, et la zone d'un mob y est
+parfois fausse : seules les provenances ecrites sur la fiche de l'OBJET sont reprises.
 
-GARDE-FOUS (le site ne doit jamais casser a cause d'une mise a jour de donnees) :
-  - la categorie doit renvoyer au moins 5000 titres, sinon on abandonne
-  - le nouveau fichier doit garder au moins 80 % des objets du precedent, sinon on abandonne
-  - ecriture atomique
-  - index.html et eq-legends.html ne sont JAMAIS modifies
+GARDE-FOUS :
+  - taille et empreinte de la copie verifiees ; copie amputee refusee ;
+  - copie injoignable : avertissement, rien n'est ecrit, pas d'echec ; l'echec ne vient que
+    si la base n'a pas pu etre rafraichie depuis JOURS_MAX jours ;
+  - ecriture atomique, les revisions en dernier : un arret au milieu se rattrape seul.
 """
+import gzip
+import hashlib
 import json
 import os
 import re
 import sys
 import time
-import urllib.parse
 import urllib.request
 from datetime import date
 
-def _nettoie(t):
-    """Retire le HTML du wiki. Sans ca, l'infobulle affichait en clair
-    "Effect: <span class='itemeff'>Ykesha</span>" au lieu de "Effect: Ykesha"."""
-    t = re.sub(r"<[Bb][Rr]\s*/?>", " ", t)
-    t = re.sub(r"<[^>]+>", "", t)
-    return re.sub(r"[ \t]{2,}", " ", t).strip()
-
-
-API = "https://eqlwiki.com/api.php"
+COPIE = "https://raw.githubusercontent.com/Maergoth/EQL-EOZ/dataset/"
+UA = {"User-Agent": "EQLegendsGuide/2.0 (+https://xm2514-svg.github.io/sites/)"}
 RACINE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-PAGE = os.path.join(RACINE, "index.html")
-OUT = os.path.join(RACINE, "items.json")
-# Base complete (~10 900 objets) pour la barre de recherche du site. Elle n'est PAS
-# chargee au demarrage : la page ne la telecharge que si le lecteur tape une recherche.
-# 331 Ko compresses, mis en cache par le navigateur ensuite.
-OUT_ALL = os.path.join(RACINE, "items-all.json")
-# Les effets ont leur propre base, independante des objets : un fichier, une chose.
-OUT_EFF = os.path.join(RACINE, "effects.json")
-OUT_QST = os.path.join(os.path.dirname(OUT), "quests.json")
-OUT_DROP = os.path.join(os.path.dirname(OUT), "drops.json")
-SEUIL_ALL = 5000
-UA = {"User-Agent": "EQLegendsGuide/1.0 (+https://xm2514-svg.github.io/sites/)"}
+REVISIONS = "tools/eqlwiki_revisions.json"
 SEUIL_TITRES = 5000
+JOURS_MAX = 7
 
 ALIAS = {
     "FBSS": "Flowing Black Silk Sash",
@@ -65,378 +49,245 @@ ALIAS = {
 }
 
 
-def api(params):
-    url = API + "?" + urllib.parse.urlencode(params)
-    for essai in range(4):
+class Indisponible(Exception):
+    """La copie du wiki est injoignable, abimee ou amputee."""
+
+
+# --- fichiers ---------------------------------------------------------------
+
+def lis(chemin):
+    """Une base du site. Absente : vide. Illisible : on s'arrete, pour ne pas l'ecraser."""
+    p = os.path.join(RACINE, chemin)
+    if not os.path.exists(p):
+        return {}
+    with open(p, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def ecris(chemin, d):
+    p = os.path.join(RACINE, chemin)
+    with open(p + ".tmp", "w", encoding="utf-8", newline="\n") as f:
+        json.dump(d, f, ensure_ascii=False)
+    os.replace(p + ".tmp", p)
+    print("%s ecrit, %.0f Ko" % (chemin, os.path.getsize(p) / 1024))
+
+
+# --- la copie du wiki -------------------------------------------------------
+
+def telecharge(nom):
+    for essai in range(1, 5):
         try:
-            return json.load(urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=40))
-        except Exception:
-            if essai == 3:
-                raise
-            time.sleep(3 * (essai + 1))
-
-
-def titres(categorie="Category:Items"):
-    out, cont = [], None
-    while True:
-        p = {"action": "query", "list": "categorymembers", "cmtitle": categorie,
-             "cmlimit": "500", "format": "json"}
-        if cont:
-            p["cmcontinue"] = cont
-        d = api(p)
-        out += [m["title"] for m in d["query"]["categorymembers"]]
-        cont = d.get("continue", {}).get("cmcontinue")
-        if not cont:
-            return [t for t in out if not t.startswith("Category:")]
-
-
-def champ(w, nom):
-    m = re.search(r"\|\s*" + nom + r"\s*=([\s\S]*?)(?=\n\|[a-zA-Z_]+\s*=|\}\})", w)
-    return m.group(1).strip() if m else ""
-
-
-def nettoie(s):
-    s = re.sub(r"<br\s*/?>", "\n", s)
-    s = re.sub(r"\[\[([^\]|]*\|)?([^\]]*)\]\]", r"\2", s)
-    s = re.sub(r"'''?", "", s)
-    s = re.sub(r"[ \t]+", " ", s)
-    return re.sub(r"\n{2,}", "\n", s).strip()
-
-
-
-def champ_sort(w, nom):
-    """Champ d'une page Spellpage. Le separateur y est "\n| nom = " AVEC espaces,
-    que champ() ne reconnait pas : elle capturait alors toute la fin de la page."""
-    m = re.search(r"\n\|\s*" + nom + r"\s*=([\s\S]*?)(?=\n\|\s*[a-zA-Z_]+\s*=|\n\}\})", w)
-    return m.group(1).strip() if m else ""
-
-
-
-def effets(items, anciens):
-    """Fiches des effets cites par les objets. Le wiki les publie sur des pages
-    Spellpage separees : la fiche objet ne porte que le nom du proc."""
-    noms = set()
-    for v in items.values():
-        for m in re.finditer(r"Effect:\s*([^(\n]+?)\s*\(", v["s"]):
-            n = m.group(1).strip()
-            if 2 < len(n) < 60:
-                noms.add(n)
-    if not noms:
-        return anciens
-    print("effets cites par les objets : %d" % len(noms))
-    out = {}
-    _recolte(sorted(noms), out, "")
-    # certains procs portent le nom d'une arme (Screaming Mace) : le nom nu mene a
-    # la page de l'OBJET, sans Spellpage. Le sort vit sous "<nom> (Spell)".
-    restes = [n for n in sorted(noms) if n not in out]
-    if restes:
-        print("effets sans page directe : %d, second essai en (Spell)" % len(restes))
-        _recolte(restes, out, " (Spell)")
-    if len(out) < len(anciens) * 0.8:
-        print("  effets : chute suspecte (%d contre %d), on garde les precedents"
-              % (len(out), len(anciens)))
-        return anciens
-    print("effets recuperes : %d" % len(out))
-    return out
-
-
-def _recolte(noms, out, suffixe):
-    """Interroge le wiki par lots de 50 et range les fiches Spellpage dans out.
-    Le suffixe eventuel est retire de la cle : elle doit correspondre au nom que
-    la ligne "Effect:" de l'objet cite."""
-    for i in range(0, len(noms), 50):
-        lot = [n + suffixe for n in noms[i:i + 50]]
-        try:
-            d = api({"action": "query", "prop": "revisions", "rvprop": "content",
-                     "rvslots": "main", "format": "json", "titles": "|".join(lot)})
+            req = urllib.request.Request(COPIE + nom, headers=UA)
+            with urllib.request.urlopen(req, timeout=90) as r:
+                return r.read()
         except Exception as e:
-            print("  effets : lot ignore (%s)" % e)
+            if essai == 4:
+                raise Indisponible("%s injoignable (%s)" % (nom, e))
+            time.sleep(10 * essai)
+
+
+def copie(connue):
+    """(version, jour, donnees). donnees vaut None si cette version est deja passee."""
+    for essai in range(1, 4):
+        try:
+            m = json.loads(telecharge("manifest.json"))
+            version, jour = m["version"], m["generatedAt"][:10]
+            date.fromisoformat(jour)
+            if version == connue:
+                return version, jour, None
+            z = telecharge(m["pack"])
+            # une publication en cours peut donner un manifeste et un paquet d'ages differents
+            if len(z) == m["bytes"] and hashlib.sha256(z).hexdigest() == m["sha256"]:
+                return version, jour, json.loads(gzip.decompress(z))
+            raison = "empreinte fausse"
+        except (KeyError, TypeError, ValueError, OSError, EOFError) as e:
+            raison = "illisible (%s)" % e
+        if essai < 3:
+            time.sleep(30)
+    raise Indisponible("copie du wiki : " + raison)
+
+
+# --- mise en forme ----------------------------------------------------------
+
+def propre(t):
+    t = (t or "").replace("&nbsp;", " ").replace("\xa0", " ")
+    t = re.sub(r"<br\s*/?>", "\n", t, flags=re.I)
+    t = re.sub(r"<[^>]+>", "", t)
+    for _ in range(3):   # modeles imbriques
+        t = re.sub(r"\{\{[^{}]*\}\}", "", t)
+    t = re.sub(r"\[\[([^\]|]*\|)?([^\]]*)\]\]", r"\2", t)
+    t = re.sub(r"'''?", "", t)
+    t = re.sub(r"[ \t]+", " ", t)
+    return re.sub(r"\s*\n\s*", "\n", t).strip()
+
+
+def deja_dit(site, wiki):
+    """Le site dit la meme chose (aux espaces pres), ou la meme chose et plus : on le garde."""
+    a, b = (" ".join(propre(t).lower().split()) for t in (site, wiki))
+    return a == b or a.startswith(b + " |")
+
+
+def provenance(x, avant=""):
+    """"Zone\n* mob" : complete ce qu'on a deja, n'en retire jamais rien."""
+    if len(avant) >= 190:   # deja coupe a 200 : on ne sait plus ce qui manque
+        return avant
+    blocs = []
+    for l in avant.split("\n") if avant else []:
+        if l.lstrip().startswith("*") and blocs:
+            blocs[-1].append(l)
+        else:
+            blocs.append([l])
+    connus = {l.strip(" *").lower() for b in blocs for l in b}
+    for s in x.get("dropSources") or []:
+        if not any(l.get("field") == "dropsfrom" for l in s.get("lootSources") or []):
             continue
-        for p in d["query"]["pages"].values():
-            if "revisions" not in p:
-                continue
-            w = p["revisions"][0]["slots"]["main"].get("*", "")
-            if "Spellpage" not in w:
-                continue
-            desc = _nettoie(nettoie(champ_sort(w, "description")))
-            slots = [_nettoie(nettoie(m.group(1))) for m in
-                     re.finditer(r"\{\{SpellSlotRow\s*\|\s*\d+\s*\|([^}]*)\}\}", w)]
-            fiche = {"d": desc, "e": [x for x in slots if x]}
-            for cle, champ_wiki in (("r", "recast_time"), ("t", "duration"), ("s", "resist")):
-                v = _nettoie(nettoie(champ_sort(w, champ_wiki)))
-                if v:
-                    fiche[cle] = v
-            if desc or fiche["e"]:
-                cle = p["title"]
-                if suffixe and cle.endswith(suffixe):
-                    cle = cle[:-len(suffixe)]
-                out[cle] = fiche
-
-
-
-def loot_du_mob(w):
-    """Le champ |known_loot d'une page de mob porte l'objet, sa rarete et le taux exact :
-
-        <li> {{:Blackened Alloy Coif}} <span class='drare'>(Rare)</span>
-             <span class='ddb'>[Overall: 15.0%]</span>
-
-    12/08/2026 : on a d'abord voulu prendre ces taux sur eqltools.com, qui les republie.
-    Ce site refuse les clients non-navigateur (403) et renvoie lui-meme vers eqlwiki :
-    "mobs, drops, and everything else the client can't legitimately give us". Autant lire
-    la source directement — c'est la meme API que le reste de ce script, sans blocage.
-    """
-    m = re.search(r"\|\s*known_loot\s*=(.*?)(?=\n\s*\|\s*[a-z_]+\s*=)", w, re.S)
-    if not m:
-        return []
-    out = []
-    for li in m.group(1).split("</li>"):
-        obj = re.search(r"\{\{:([^}|]+)", li)
-        if not obj:
+        zone, mob = propre(s.get("zone")), propre(s.get("name"))
+        if not mob or mob.lower() in connus:
             continue
-        rar = re.search(r"'drare'>\(([^)]+)\)", li)
-        pct = re.search(r"Overall:\s*([\d.]+)%", li)
-        e = {"o": obj.group(1).strip()}
-        if rar:
-            e["r"] = rar.group(1)
-        if pct:
-            e["dr"] = pct.group(1) + "%"
-        out.append(e)
-    return out
+        connus.add(mob.lower())
+        bloc = next((b for b in blocs if b[0].strip().lower() == zone.lower()), None)
+        if bloc is None:
+            bloc = [zone] if zone else []
+            blocs.append(bloc)
+        bloc.append("* " + mob)
+    d = "\n".join(l for b in blocs for l in b)
+    if d != avant and len(d) > 200:
+        d = d[:201].rsplit("\n", 1)[0][:200]
+        if len(d) < len(avant):
+            return avant
+    return d
 
 
-def niveau_et_loc(w):
-    """|level et |location d'une page de mob. location liste des couples (x, y)."""
-    # champ() ne s'arrete pas au champ suivant : on coupe a la premiere fin de ligne
-    lvl = (champ(w, "level").split("\n")[0].split("|")[0].strip() or None)
-    if lvl:
-        lvl = lvl[:12]
-    loc = re.findall(r"\(\s*(-?\d+)\s*,\s*(-?\d+)\s*\)", champ(w, "location"))
-    return lvl, [[int(x), int(y)] for x, y in loc[:4]]
-
-
-def usages(w):
-    """A quoi sert l'objet : quetes liees et recettes. Deux champs que le wiki remplit
-    sur la fiche objet et que l'on ignorait — c'est la seule information utile pour les
-    35 % d'objets sans aucune stat (cles, composants, pages de recherche)."""
-    # 12/08/2026 : |relatedquests et |recipes ne sont remplis que sur 123 objets sur
-    # 10 855. L'information vit en fait dans |notes et |playercrafted — sans eux,
-    # Celestial Temper n'affichait que son poids et sa taille alors que sa page dit
-    # a quoi il sert et comment on le fabrique.
-    def lignes(nom):
-        v = _nettoie(nettoie(champ(w, nom)))
-        v = re.sub(r"\{\{[^{}\n]*(\}\})?", "", v)   # {{SmIcon|1015}} — nettoie() a deja mange les }}
-        return [x for x in (re.sub(r"\s+", " ", y.strip(" *:'")) for y in v.split("\n")) if x]
-
-    out = {}
-    q = lignes("relatedquests")
-    r = lignes("recipes")
-    n = lignes("notes")
-    c = lignes("playercrafted")
-    if q:
-        out["q"] = q[:6]
-    if r:
-        out["r"] = r[:6]
+def usage(x, avant):
+    """A quoi sert l'objet. Ce que le site dit deja reste."""
+    u = dict(avant)
+    sources = x.get("acquisitionSources") or []
+    for cle, genres, maxi in (("q", ("related", "quest"), 6), ("c", ("craft",), 8)):
+        noms = [propre(s.get("name")) for s in sources if s.get("kind") in genres]
+        noms = list(dict.fromkeys(n for n in noms if n))[:maxi]
+        if noms and not u.get(cle):
+            u[cle] = noms
+    n = re.sub(r"\s+", " ", re.sub(r"(?m)^[*:\s]+", "", propre(x.get("notes")))).strip()[:300]
     if n:
-        out["n"] = " ".join(n)[:300]
-    if c:
-        out["c"] = c[:8]
-    return out
+        u["n"] = n
+    return u
+
+
+def droppeurs(x, npcs):
+    out = []
+    for nom in dict.fromkeys(s.get("name") for s in x.get("dropSources") or []):
+        if not nom:
+            continue
+        ligne, n = {"m": nom}, npcs.get(nom, {})
+        bas, haut = n.get("levelMin"), n.get("levelMax")
+        if bas:
+            ligne["lvl"] = "%s-%s" % (bas, haut) if haut and haut != bas else str(bas)
+        if n.get("loc"):
+            ligne["loc"] = n["loc"][:2]
+        out.append(ligne)
+    return out[:8]
+
+
+def effets_du_jeu(stats, connus):
+    """Effets cites et inconnus du site, decrits d'apres les fichiers du JEU (spells.json).
+    Une description a trous (#1, @2, %3, $4) ne veut rien dire pour le lecteur : ignoree."""
+    desc = {}
+    for s in lis("spells.json").get("spells", {}).values():
+        d = s.get("d") or ""
+        if d and not re.search(r"[#@%$]", d):
+            desc.setdefault(s.get("n"), d)
+    cites = {e for s in stats for e in re.findall(r"Effect:\s*([^(\n]+?)\s*\(", s)}
+    return {e: {"d": desc[e], "e": []} for e in sorted(cites) if e not in connus and e in desc}
+
+
+def cites_dans_le_guide(noms):
+    with open(os.path.join(RACINE, "index.html"), encoding="utf-8") as f:
+        page = f.read()
+    texte = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ",
+                   re.sub(r"<script.*?</script>", "", page, flags=re.S)))
+    vus = {n for n in noms if len(n) >= 6 and n in texte}
+    return vus | {v for a, v in ALIAS.items() if v in noms and (a in texte or v in texte)}
+
+
+# --- passage ----------------------------------------------------------------
+
+def passage():
+    rev = lis(REVISIONS)
+    connues = rev.get("items", {})
+    version, jour, d = copie(rev.get("version"))
+    if d is None:
+        print("copie du %s : deja dans la base, rien a faire" % jour)
+        if (date.today() - date.fromisoformat(jour)).days > JOURS_MAX:
+            print("::warning::la copie publique du wiki n a plus bouge depuis le %s" % jour)
+        return
+
+    wiki = {x["wikiTitle"]: x for x in d.get("items") or []
+            if x.get("wikiTitle") and propre("\n".join(x.get("displayLines") or []))}
+    tous = lis("items-all.json")
+    items = tous.setdefault("items", {})
+    avant = len(connues) or len(items)      # les objets propres au site ne comptent pas
+    if len(wiki) < SEUIL_TITRES or len(wiki) < avant * 0.8:
+        raise Indisponible("copie amputee : %d objets contre %d" % (len(wiki), avant))
+
+    guide, quetes = lis("items.json"), lis("quests.json")
+    drops, effets = lis("drops.json"), lis("effects.json")
+    uses = quetes.setdefault("uses", {})
+    butin = drops.setdefault("drops", {})
+    npcs = {n.get("wikiTitle"): n for n in d.get("npcs") or []}
+
+    neufs, corriges = [], []
+    for nom, x in wiki.items():
+        s, avant = propre("\n".join(x["displayLines"])), items.get(nom)
+        if avant:
+            if nom in connues:
+                if connues[nom] == x.get("revisionId"):
+                    continue            # le wiki n'a pas bouge : le site garde le sien
+            elif deja_dit(avant["s"], s):
+                continue                # premier passage : deja d'accord
+        avant = avant or {}
+        fiche = dict(avant, s=avant["s"] if avant and deja_dit(avant["s"], s) else s,
+                     d=provenance(x, avant.get("d", "")))
+        u = usage(x, uses.get(nom, {}))
+        if u and u != uses.get(nom):
+            uses[nom] = u
+        if nom not in butin:
+            lignes = droppeurs(x, npcs)
+            if lignes:
+                butin[nom] = lignes
+        if fiche != avant:
+            (corriges if avant else neufs).append(nom)
+            items[nom] = fiche
+
+    ancien = guide.get("items", {})
+    touches = set(neufs) | set(corriges)
+    vises = cites_dans_le_guide(set(items) | set(ancien))
+    nouveau = {n: items[n] if n in touches or n not in ancien else ancien[n] for n in sorted(vises)}
+    if len(nouveau) < len(ancien) * 0.8:
+        raise Indisponible("items.json : %d objets contre %d avant" % (len(nouveau), len(ancien)))
+
+    plus = effets_du_jeu((items[n]["s"] for n in touches), effets.get("effects", {}))
+    effets.setdefault("effects", {}).update(plus)
+    guide["alias"] = dict(ALIAS, **guide.get("alias", {}))
+    guide["items"] = nouveau
+    print("copie du %s : %d objets nouveaux, %d corriges, %d effets nouveaux, %d dans le guide"
+          % (jour, len(neufs), len(corriges), len(plus), len(nouveau)))
+
+    for chemin, base in (("items-all.json", tous), ("quests.json", quetes), ("drops.json", drops),
+                         ("effects.json", effets), ("items.json", guide)):
+        base["updated"] = jour
+        ecris(chemin, base)
+    ecris(REVISIONS, {"version": version,
+                      "items": {n: x.get("revisionId") for n, x in sorted(wiki.items())}})
 
 
 def main():
-    page = open(PAGE, encoding="utf-8").read()
-    texte = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ",
-                   re.sub(r"<script.*?</script>", "", page, flags=re.S)))
-
-    tous = titres()
-    if len(tous) < SEUIL_TITRES:
-        sys.exit("ABANDON : seulement %d titres recuperes" % len(tous))
-    print("titres dans la categorie Items : %d" % len(tous))
-
-    vises = [t for t in tous if len(t) >= 6 and t in texte]
-    for a, vrai in ALIAS.items():
-        if (a in texte or vrai in texte) and vrai in tous and vrai not in vises:
-            vises.append(vrai)
-    print("objets cites dans le guide : %d" % len(vises))
-
-    items = {}
-    for i in range(0, len(vises), 50):
-        d = api({"action": "query", "prop": "revisions", "rvprop": "content", "rvslots": "main",
-                 "format": "json", "titles": "|".join(vises[i:i + 50])})
-        for p in d["query"]["pages"].values():
-            if "revisions" not in p:
-                continue
-            w = p["revisions"][0]["slots"]["main"].get("*", "")
-            s = nettoie(champ(w, "statsblock"))
-            if s:
-                items[p["title"]] = {"s": _nettoie(s), "d": _nettoie(nettoie(champ(w, "dropsfrom")))[:200]}
-
-    if os.path.exists(OUT):
-        try:
-            ancien = json.load(open(OUT, encoding="utf-8")).get("items", {})
-            if ancien and len(items) < len(ancien) * 0.8:
-                sys.exit("ABANDON : %d objets contre %d avant, fichier conserve" % (len(items), len(ancien)))
-        except Exception:
-            pass
-
-    # --- base complete pour la recherche du site
-    tous_items = {}
-    tous_quetes = {}
-    for i in range(0, len(tous), 50):
-        try:
-            d = api({"action": "query", "prop": "revisions", "rvprop": "content",
-                     "rvslots": "main", "format": "json", "titles": "|".join(tous[i:i + 50])})
-        except Exception as e:
-            print("  base complete : lot ignore (%s)" % e)
-            continue
-        for p in d["query"]["pages"].values():
-            if "revisions" not in p:
-                continue
-            w = p["revisions"][0]["slots"]["main"].get("*", "")
-            st = nettoie(champ(w, "statsblock"))
-            if st:
-                tous_items[p["title"]] = {"s": _nettoie(st),
-                                          "d": _nettoie(nettoie(champ(w, "dropsfrom")))[:200]}
-            # base des usages : a quoi sert un objet qui n'a aucune stat (composant de
-            # quete, de recherche ou de craft). Meme page deja telechargee, zero requete
-            # de plus. Base independante, comme effects.json.
-            us = usages(w)
-            if us:
-                tous_quetes[p["title"]] = us
-        if (i // 50) % 20 == 0:
-            print("  base complete : %d/%d" % (i, len(tous)))
-
-    if len(tous_items) >= SEUIL_ALL:
-        anc_all = 0
-        if os.path.exists(OUT_ALL):
-            try:
-                anc_all = len(json.load(open(OUT_ALL, encoding="utf-8")).get("items", {}))
-            except Exception:
-                pass
-        if anc_all and len(tous_items) < anc_all * 0.8:
-            print("base complete : chute suspecte (%d contre %d), fichier conserve"
-                  % (len(tous_items), anc_all))
-        else:
-            tmp = OUT_ALL + ".tmp"
-            json.dump({"source": "eqlwiki.com", "updated": date.today().isoformat(),
-                       "items": tous_items}, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-            os.replace(tmp, OUT_ALL)
-            print("items-all.json : %d objets, %.0f Ko"
-                  % (len(tous_items), os.path.getsize(OUT_ALL) / 1024))
-    else:
-        print("base complete : seulement %d objets, fichier precedent conserve" % len(tous_items))
-
-    # --- base des effets, independante (couvre les objets du guide ET la base complete)
-    if tous_quetes:
-        anc_q = 0
-        if os.path.exists(OUT_QST):
-            try:
-                anc_q = len(json.load(open(OUT_QST, encoding="utf-8")).get("uses", {}))
-            except Exception:
-                pass
-        if anc_q and len(tous_quetes) < anc_q * 0.8:
-            print("quests.json : chute suspecte (%d contre %d), fichier conserve"
-                  % (len(tous_quetes), anc_q))
-        else:
-            tmp_q = OUT_QST + ".tmp"
-            json.dump({"source": "eqlwiki.com", "updated": date.today().isoformat(),
-                       "uses": tous_quetes}, open(tmp_q, "w", encoding="utf-8"), ensure_ascii=False)
-            os.replace(tmp_q, OUT_QST)
-            print("quests.json : %d objets avec un usage, %.0f Ko"
-                  % (len(tous_quetes), os.path.getsize(OUT_QST) / 1024))
-
-    # --- base des taux de drop : QUI droppe QUOI, a quel taux (Category:NPCs, 8 184 pages)
     try:
-        npcs = titres("Category:NPCs")
-        print("NPCs a balayer : %d" % len(npcs))
-    except Exception as e:
-        npcs = []
-        print("drops : liste des NPCs indisponible (%s)" % type(e).__name__)
-
-    par_objet = {}
-    for i in range(0, len(npcs), 50):
-        try:
-            d = api({"action": "query", "prop": "revisions", "rvprop": "content",
-                     "rvslots": "main", "format": "json", "titles": "|".join(npcs[i:i + 50])})
-        except Exception as e:
-            print("  drops : lot ignore (%s)" % e)
-            continue
-        for p in d["query"]["pages"].values():
-            if "revisions" not in p:
-                continue
-            w = p["revisions"][0]["slots"]["main"].get("*", "")
-            butin = loot_du_mob(w)
-            if not butin:
-                continue
-            lvl, loc = niveau_et_loc(w)
-            for e in butin:
-                ligne = {"m": p["title"]}
-                if lvl:
-                    ligne["lvl"] = lvl
-                if loc:
-                    ligne["loc"] = loc[0]
-                if e.get("dr"):
-                    ligne["dr"] = e["dr"]
-                if e.get("r"):
-                    ligne["r"] = e["r"]
-                par_objet.setdefault(e["o"], []).append(ligne)
-        if (i // 50) % 20 == 0:
-            print("  drops : %d/%d  ->  %d objets" % (i, len(npcs), len(par_objet)))
-
-    if par_objet:
-        # le meilleur taux connu d'abord : c'est ce que le lecteur veut voir
-        def cle(x):
-            try:
-                return -float(x.get("dr", "0").rstrip("%"))
-            except ValueError:
-                return 0.0
-        for o in par_objet:
-            par_objet[o] = sorted(par_objet[o], key=cle)[:8]
-        anc_d = 0
-        if os.path.exists(OUT_DROP):
-            try:
-                anc_d = len(json.load(open(OUT_DROP, encoding="utf-8")).get("drops", {}))
-            except Exception:
-                pass
-        if anc_d and len(par_objet) < anc_d * 0.8:
-            print("drops.json : chute suspecte (%d contre %d), fichier conserve"
-                  % (len(par_objet), anc_d))
-        else:
-            tmp_d = OUT_DROP + ".tmp"
-            json.dump({"source": "eqlwiki.com", "updated": date.today().isoformat(),
-                       "npcs": len(npcs), "drops": par_objet},
-                      open(tmp_d, "w", encoding="utf-8"), ensure_ascii=False)
-            os.replace(tmp_d, OUT_DROP)
-            print("drops.json : %d objets, %.0f Ko"
-                  % (len(par_objet), os.path.getsize(OUT_DROP) / 1024))
-
-    anciens_eff = {}
-    if os.path.exists(OUT_EFF):
-        try:
-            anciens_eff = json.load(open(OUT_EFF, encoding="utf-8")).get("effects", {})
-        except Exception:
-            pass
-    source_eff = dict(items)
-    source_eff.update(tous_items)
-    try:
-        eff = effets(source_eff, anciens_eff)
-    except Exception as e:
-        print("effets : echec, on garde les precedents (%s)" % e)
-        eff = anciens_eff
-    if eff:
-        tmp_e = OUT_EFF + ".tmp"
-        json.dump({"source": "eqlwiki.com", "updated": date.today().isoformat(), "effects": eff},
-                  open(tmp_e, "w", encoding="utf-8"), ensure_ascii=False)
-        os.replace(tmp_e, OUT_EFF)
-        print("effects.json : %d effets, %.0f Ko" % (eff and len(eff), os.path.getsize(OUT_EFF) / 1024))
-
-    data = {"source": "eqlwiki.com", "updated": date.today().isoformat(),
-            "alias": ALIAS, "items": items}
-    tmp = OUT + ".tmp"
-    json.dump(data, open(tmp, "w", encoding="utf-8"), ensure_ascii=False)
-    os.replace(tmp, OUT)
-    print("items.json : %d objets, %d effets, %.1f Ko, %s"
-          % (len(items), len(eff), os.path.getsize(OUT) / 1024, data["updated"]))
+        passage()
+    except Indisponible as e:
+        print("::warning::%s. Rien n'est change, nouvel essai au prochain passage." % e)
+        maj = lis("items-all.json").get("updated")
+        if maj and (date.today() - date.fromisoformat(maj)).days > JOURS_MAX:
+            sys.exit("La base n'a pas pu etre rafraichie depuis le %s." % maj)
 
 
 if __name__ == "__main__":

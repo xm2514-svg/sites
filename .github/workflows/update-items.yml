@@ -12,13 +12,13 @@ jobs:
   update:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
-      - name: Regenerer items.json depuis eqlwiki
+      - name: Ajouter les objets nouveaux ou corriges du wiki
         run: python tools/update_items.py
 
       # items-all.json sortait deja de l'etape precedente mais n'etait jamais commite :
@@ -97,7 +97,7 @@ jobs:
 
       - name: Publier si quelque chose a change
         run: |
-          FICHIERS="items.json items-all.json items-calc.json effects.json quests.json drops.json"
+          FICHIERS="items.json items-all.json items-calc.json effects.json quests.json drops.json tools/eqlwiki_revisions.json"
           SUIVIS=""
           for f in $FICHIERS; do [ -f "$f" ] && SUIVIS="$SUIVIS $f"; done
           if git diff --quiet -- $SUIVIS; then
